@@ -518,8 +518,11 @@ export default class FocusModeManager {
     private _backdrop: FocusModeBackdrop | null;
     private _syncSourceId: number;
     private _abandonedTimeoutId: number;
+    private readonly _onActiveChanged: (active: boolean) => void;
 
-    constructor() {
+    /** onActiveChanged is called when entering and leaving focus mode. */
+    constructor(onActiveChanged: (active: boolean) => void = () => {}) {
+        this._onActiveChanged = onActiveChanged;
         this._signals = new SignalHandling();
         this._windows = new Map();
         this._window = null;
@@ -551,6 +554,7 @@ export default class FocusModeManager {
         this._grabbedWindow = null;
         this._backdrop?.destroy(animate);
         this._backdrop = null;
+        this._onActiveChanged(false);
     }
 
     public destroy() {
@@ -567,6 +571,7 @@ export default class FocusModeManager {
 
         debug('enter focus mode');
         this._focusWindow(target);
+        this._onActiveChanged(true);
 
         this._signals.connect(global.display, 'notify::focus-window', () =>
             this._scheduleSync()

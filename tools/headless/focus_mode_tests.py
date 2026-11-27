@@ -485,6 +485,51 @@ wait(lambda s: find(s, SIDE)[1] is None)
 js(SIDE_SETTING % '[]')
 activate(EDITOR)
 
+# 9d. a window maximized when it is opened gets the right smart border radius
+# once focus mode unmaximizes it, although it keeps its square corners for a
+# while (libadwaita animates them)
+MAXIMIZED = 'org.tilingshell.MaximizedTest'
+TS = 'Main.extensionManager.lookup("%s").stateObj' % ctl.UUID
+js(f'{TS}.getSettings().set_boolean("enable-window-border", true); '
+   f'{TS}.getSettings().set_boolean("enable-smart-window-border-radius", true); ""')
+ctl.run([os.path.join(os.path.dirname(os.path.abspath(__file__)), 'maximized_window.js')])
+st = wait(lambda s: s['focus'] == MAXIMIZED and find(s, MAXIMIZED)[1]['max'], 20)
+time.sleep(1)
+st = enter(MAXIMIZED)
+time.sleep(1.5)  # every measure is done
+RADIUS = 'JSON.stringify(global.display.focus_window.__ts_cached_radius ?? null)'
+radius = ctl.js_json(RADIUS)
+js(f'{TS}._windowBorderManager._border._computeBorderRadius(global.display.focus_window.get_compositor_private()); ""')
+time.sleep(0.5)
+remeasured = ctl.js_json(RADIUS)
+check('border radius: measured on the unmaximized window', radius and radius[0] > 0 and radius[2] > 0, radius)
+check('border radius: same as measuring it again later', radius == remeasured, f'{radius} != {remeasured}')
+time.sleep(0.3)
+ctl.shot('9-border-radius')
+ctl.keys(['<Super>f'])
+wait(lambda s: not has_backdrop(s))
+js('global.display.focus_window.delete(global.get_current_time()); ""')
+wait(lambda s: find(s, MAXIMIZED)[1] is None)
+
+# the border of the focused window is hidden in focus mode
+BORDER = ('JSON.stringify(global.window_group.get_children()'
+          '.filter(a => a.get_style_class_name?.() === "window-border").map(a => a.visible))')
+activate(EDITOR)
+check('border: shown out of focus mode', ctl.wait(lambda s: ctl.js_json(BORDER) == [True]) and
+      ctl.js_json(BORDER) == [True], ctl.js_json(BORDER))
+assert_focus_mode('border', enter(EDITOR), EDITOR)
+check('border: hidden in focus mode', ctl.js_json(BORDER) == [False], ctl.js_json(BORDER))
+activate(CALC)
+check('border: still hidden after switching windows', ctl.js_json(BORDER) == [False], ctl.js_json(BORDER))
+activate(EDITOR)
+ctl.keys(['<Super>f'])
+wait(lambda s: not has_backdrop(s) and all_restored(s, orig))
+time.sleep(0.5)  # the border fades in
+check('border: shown again after leaving focus mode', ctl.js_json(BORDER) == [True], ctl.js_json(BORDER))
+js(f'{TS}.getSettings().reset("enable-window-border"); '
+   f'{TS}.getSettings().reset("enable-smart-window-border-radius"); ""')
+activate(EDITOR)
+
 # 10. closing the focused window moves focus mode to the next one, closing the last one leaves it
 enter(EDITOR)
 js('global.display.focus_window.delete(global.get_current_time()); ""')

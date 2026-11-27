@@ -9,11 +9,13 @@ export class WindowBorderManager {
     private _border: WindowBorder | null;
     private _enableScaling: boolean;
     private _interfaceSettings: Gio.Settings;
+    private _suspended: boolean;
 
     constructor(enableScaling: boolean) {
         this._signals = new SignalHandling();
         this._border = null;
         this._enableScaling = enableScaling;
+        this._suspended = false;
         this._interfaceSettings = new Gio.Settings({
             schema_id: 'org.gnome.desktop.interface',
         });
@@ -31,6 +33,14 @@ export class WindowBorderManager {
                 else this._turnOff();
             },
         );
+    }
+
+    /**
+     * Hide the border, e.g. in focus mode where the focused window is obvious.
+     */
+    public set suspended(val: boolean) {
+        this._suspended = val;
+        if (this._border) this._border.suspended = val;
     }
 
     private _turnOn() {
@@ -80,9 +90,10 @@ export class WindowBorderManager {
             return;
         }
 
-        if (!this._border)
+        if (!this._border) {
             this._border = new WindowBorder(metaWindow, this._enableScaling);
-        else this._border.trackWindow(metaWindow);
+            this._border.suspended = this._suspended;
+        } else this._border.trackWindow(metaWindow);
     }
 }
 

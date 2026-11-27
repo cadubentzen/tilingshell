@@ -13,7 +13,11 @@ import {
 Gio._promisify(Shell.Screenshot, 'composite_to_stream');
 
 const DEFAULT_BORDER_RADIUS = 11;
-const SMART_BORDER_RADIUS_FIRST_FRAME_DELAY = 240;
+// When to measure the border radius of a window after it is shown or
+// unmaximized (ms). Windows may keep showing their previous state for a while,
+// e.g. GTK animates the corners of a window back after unmaximizing it, so
+// measure a few times: the last measure wins.
+const SMART_BORDER_RADIUS_DELAYS = [240, 500, 1000];
 
 interface WindowWithCachedRadius extends Meta.Window {
     __ts_cached_radius: [number, number, number, number] | undefined;
@@ -32,6 +36,7 @@ export default class WindowBorder extends St.DrawingArea {
     private _timeout: GLib.Source | undefined;
     private _delayedSmartBorderRadius: boolean;
     private _scaledBorderWidth: number;
+    private _suspended: boolean;
 
     constructor(win: Meta.Window, enableScaling: boolean) {
         super({
@@ -44,6 +49,7 @@ export default class WindowBorder extends St.DrawingArea {
         this._windowMonitor = win.get_monitor();
         this._enableScaling = enableScaling;
         this._delayedSmartBorderRadius = false;
+        this._suspended = false;
         const smartRadius = Settings.ENABLE_SMART_WINDOW_BORDER_RADIUS;
         this._borderRadiusValue = [
             DEFAULT_BORDER_RADIUS,
@@ -185,6 +191,10 @@ export default class WindowBorder extends St.DrawingArea {
                 this._runComputeBorderRadiusTimeout(winActor);
             }
 
+            // the window is still settling: measure again once it is done
+            if (this._timeout && Settings.ENABLE_SMART_WINDOW_BORDER_RADIUS)
+                this._runComputeBorderRadiusTimeout(winActor);
+
             const rect = this._window.get_frame_rect();
             this.set_size(
                 rect.width + (2 * this._scaledBorderWidth),
@@ -219,14 +229,27 @@ export default class WindowBorder extends St.DrawingArea {
         if (this._timeout) clearTimeout(this._timeout);
         this._timeout = undefined;
 
-        this._timeout = setTimeout(() => {
-            this._computeBorderRadius(winActor).then(() => this.updateStyle());
-            if (this._timeout) clearTimeout(this._timeout);
-            this._timeout = undefined;
-        }, SMART_BORDER_RADIUS_FIRST_FRAME_DELAY);
+        const measure = (step: number) => {
+            const previous = step > 0 ? SMART_BORDER_RADIUS_DELAYS[step - 1] : 0;
+            this._timeout = setTimeout(() => {
+                this._timeout = undefined;
+                if (step + 1 < SMART_BORDER_RADIUS_DELAYS.length)
+                    measure(step + 1);
+                this._computeBorderRadius(winActor).then(() => this.updateStyle());
+            }, SMART_BORDER_RADIUS_DELAYS[step] - previous);
+        };
+        measure(0);
     }
 
     private async _computeBorderRadius(winActor: Meta.WindowActor) {
+        const window = winActor.metaWindow as WindowWithCachedRadius;
+        const radius: [number, number, number, number] = [
+            ...(window.__ts_cached_radius ?? (
+                window === this._window
+                    ? this._borderRadiusValue
+                    : [DEFAULT_BORDER_RADIUS, DEFAULT_BORDER_RADIUS, 0, 0]
+            )),
+        ] as [number, number, number, number];
         // we are only interested into analyze the leftmost pixels (i.e. the whole left border)
         const width = 3;
         const height = winActor.metaWindow.get_frame_rect().height;
@@ -280,39 +303,25 @@ export default class WindowBorder extends St.DrawingArea {
         // iterate pixels from top to bottom
         for (let i = 0; i < height; i++) {
             if (pixels[i * width * 4 + 3] > alphaThreshold) {
-                this._borderRadiusValue[St.Corner.TOPLEFT] = i;
-                this._borderRadiusValue[St.Corner.TOPRIGHT] =
-                    this._borderRadiusValue[St.Corner.TOPLEFT];
+                radius[St.Corner.TOPLEFT] = i;
+                radius[St.Corner.TOPRIGHT] = radius[St.Corner.TOPLEFT];
                 break;
             }
         }
         // iterate pixels from bottom to top
-        for (let i = height - 1; i >= height - this._borderRadiusValue[St.Corner.TOPLEFT] - 2; i--) {
+        for (let i = height - 1; i >= height - radius[St.Corner.TOPLEFT] - 2; i--) {
             if (pixels[i * width * 4 + 3] > alphaThreshold) {
-                this._borderRadiusValue[St.Corner.BOTTOMLEFT] = height - i - 1;
-                this._borderRadiusValue[St.Corner.BOTTOMRIGHT] =
-                    this._borderRadiusValue[St.Corner.BOTTOMLEFT];
+                radius[St.Corner.BOTTOMLEFT] = height - i - 1;
+                radius[St.Corner.BOTTOMRIGHT] = radius[St.Corner.BOTTOMLEFT];
                 break;
             }
         }
         stream.close(null);
 
-        const cached_radius: [number, number, number, number] = [
-            DEFAULT_BORDER_RADIUS,
-            DEFAULT_BORDER_RADIUS,
-            0,
-            0,
-        ];
-        cached_radius[St.Corner.TOPLEFT] =
-            this._borderRadiusValue[St.Corner.TOPLEFT];
-        cached_radius[St.Corner.TOPRIGHT] =
-            this._borderRadiusValue[St.Corner.TOPRIGHT];
-        cached_radius[St.Corner.BOTTOMLEFT] =
-            this._borderRadiusValue[St.Corner.BOTTOMLEFT];
-        cached_radius[St.Corner.BOTTOMRIGHT] =
-            this._borderRadiusValue[St.Corner.BOTTOMRIGHT];
-        (this._window as WindowWithCachedRadius).__ts_cached_radius =
-            cached_radius;
+        // the measure is for this window, even if the border moved to
+        // another one meanwhile
+        window.__ts_cached_radius = radius;
+        if (window === this._window) this._borderRadiusValue = [...radius];
     }
 
     public updateStyle(): void {
@@ -433,8 +442,29 @@ export default class WindowBorder extends St.DrawingArea {
         cr.$dispose();
     }
 
+    /** Keep the border hidden, while still tracking the window. */
+    public set suspended(val: boolean) {
+        if (this._suspended === val) return;
+        this._suspended = val;
+        if (val) {
+            this.remove_all_transitions();
+            this.close();
+            return;
+        }
+
+        const win = this._window;
+        const winActor = win.get_compositor_private() as Meta.WindowActor | null;
+        if (
+            !win.is_fullscreen() &&
+            !(win.maximizedVertically && win.maximizedHorizontally) &&
+            !win.minimized &&
+            winActor?.visible
+        )
+            this.open();
+    }
+
     public open() {
-        if (this.visible) return;
+        if (this.visible || this._suspended) return;
 
         this.show();
         this.ease({

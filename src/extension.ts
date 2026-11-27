@@ -179,7 +179,11 @@ export default class TilingShellExtension extends Extension {
         this._raiseTogetherManager.enable();
 
         this._focusModeManager?.destroy();
-        this._focusModeManager = new FocusModeManager();
+        // the border is not needed to find the focused window in focus mode
+        this._focusModeManager = new FocusModeManager((active) => {
+            if (this._windowBorderManager)
+                this._windowBorderManager.suspended = active;
+        });
 
         this.createIndicator();
 
@@ -249,6 +253,8 @@ export default class TilingShellExtension extends Extension {
                 this._windowBorderManager = new WindowBorderManager(
                     !this._fractionalScalingEnabled,
                 );
+                this._windowBorderManager.suspended =
+                    this._focusModeManager?.active ?? false;
                 this._windowBorderManager.enable();
             },
         );
