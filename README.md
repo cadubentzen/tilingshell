@@ -187,6 +187,13 @@ Yes. From the extension's preferences you find a section called Windows Suggesti
 
 Press <kbd>SUPER</kbd>+<kbd>F</kbd> to focus on a single window: it is centered on its monitor with a **2:1 aspect ratio**, taking the whole height (or the whole width if the screen is narrower than 2:1), while the rest of the monitor shows the **blurred desktop background**. The other windows of the monitor get the same centered size and position behind the blurred background, so you can switch between them (for example with <kbd>ALT</kbd>+<kbd>TAB</kbd>) while still seeing only one at a time. Press <kbd>SUPER</kbd>+<kbd>F</kbd> again to leave focus mode and bring every window back to its original position and size, maximized windows included. Focus mode is also left when switching workspace. The keybinding can be changed from the extension's preferences.
 
+Picture-in-picture video windows stay visible in the blurred area on the left of the focused window. You can keep small apps there too (for example a timer or a time tracker): list their application ids in the `focus-mode-side-apps` setting, and their windows are centered in that area, above the picture-in-picture windows:
+
+```sh
+gsettings --schemadir ~/.local/share/gnome-shell/extensions/tilingshell@ferrarodomenico.com/schemas \
+    set org.gnome.shell.extensions.tilingshell focus-mode-side-apps "['org.gnome.clocks']"
+```
+
 <p align="right"><b>Go to Usage</b> <a href="#usage">⬆️</a></p>
 
 ## Installation

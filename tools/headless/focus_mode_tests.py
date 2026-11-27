@@ -18,6 +18,7 @@ import ctl  # noqa: E402
 EDITOR, CALC, CLOCKS = 'org.gnome.TextEditor', 'org.gnome.Calculator', 'org.gnome.clocks'
 PIP_TITLE = 'Picture-in-Picture'
 PIP_WINDOW = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pip_window.js')
+SIDE, SIDE_WINDOW = 'org.tilingshell.SideTest', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'side_window.js')
 failures = []
 
 
@@ -80,7 +81,7 @@ def all_centered(st, monitor=None):
     if monitor is None:
         monitor = next((w['monitor'] for w in st['stack'] if w.get('focus')), 0)
     wins = [w for w in st['stack']
-            if w['cls'] != 'BACKDROP' and w.get('title') != PIP_TITLE
+            if w['cls'] not in ('BACKDROP', SIDE) and w.get('title') != PIP_TITLE
             and not w['min'] and w['monitor'] == monitor]
     return bool(wins) and all(w['r'] == expected_rect(st) for w in wins)
 
@@ -104,8 +105,29 @@ def pip_layout(st, sizes):
     """Picture-in-picture rects for windows of the given original sizes:
     stacked in the pip area at its full width (or scaled down to fit its
     height), keeping their aspect ratio, at the bottom."""
+    return pip_layout_in(pip_area(st), st['innerGaps'], sizes)
+
+
+def side_layout(st, pip_sizes, side_size):
+    """Rect of a side window of the given original size: kept at its size, and
+    centered in the pip area above the picture-in-picture windows (the pips
+    being laid out below the room the side window needs)."""
     ax, ay, aw, ah = pip_area(st)
     gap = st['innerGaps']
+    w, h = side_size
+    room_bottom = ay + ah
+    if pip_sizes:
+        reserved = min(ah, h + gap)
+        pips_rects = pip_layout_in([ax, ay + reserved, aw, ah - reserved], gap, pip_sizes)
+        room_bottom = min(r[1] for r in pips_rects) - gap
+    room = max(0, room_bottom - ay)
+    scale = min(1, max(0, room) / h)
+    height, width = math.floor(h * scale), min(w, aw)
+    return [ax + (aw - width) // 2, ay + math.floor((room - h * scale) / 2), width, height]
+
+
+def pip_layout_in(area, gap, sizes):
+    ax, ay, aw, ah = area
     total_gaps = gap * (len(sizes) - 1)
     heights = [aw / (w / h) for w, h in sizes]
     total = sum(heights)
@@ -139,10 +161,10 @@ def assert_focus_mode(name, st, cls):
     check(f'{name}: backdrop right below the focused window', i_bd == i_win - 1, st['stack'])
     below = [w['cls'] for w in st['stack'][:max(i_bd, 0)]]
     # minimized windows keep their stacking position but are not drawn,
-    # picture-in-picture windows stay above
+    # picture-in-picture and side windows stay above
     check(f'{name}: other windows hidden below the backdrop',
           all(w['cls'] in below or (w['min'] and not w['visible'])
-              for w in st['stack'] if w['cls'] not in (cls, 'BACKDROP') and w.get('title') != PIP_TITLE),
+              for w in st['stack'] if w['cls'] not in (cls, 'BACKDROP', SIDE) and w.get('title') != PIP_TITLE),
           st['stack'])
 
 
@@ -394,6 +416,73 @@ else:
 js('global.get_window_actors().map(a => a.meta_window).filter(w => w.get_title() === "%s")'
    '.forEach(w => w.delete(global.get_current_time())); ""' % PIP_TITLE)
 wait(lambda s: not pips(s))
+activate(EDITOR)
+
+# 9c. windows of the side apps go in the blurred area on the left too, centered
+# above the picture-in-picture windows
+SIDE_SETTING = ('Main.extensionManager.lookup("%s").stateObj.getSettings()'
+                '.set_strv("focus-mode-side-apps", %%s); ""' % ctl.UUID)
+js(SIDE_SETTING % '["org.tilingshell.SideTest"]')
+st = launch([SIDE_WINDOW, '340', '300'], SIDE)
+side_orig = rect(st, SIDE)
+side_size = tuple(side_orig[2:])
+activate(EDITOR)
+if pip_area(st) is None:
+    print('SKIP side apps: no room on the left of the focused window')
+else:
+    st = enter(EDITOR)
+    st = wait(lambda s: rect(s, SIDE) == side_layout(s, [], side_size))
+    assert_focus_mode('side', st, EDITOR)
+    check('side: centered in the blurred area, at its size', rect(st, SIDE) == side_layout(st, [], side_size),
+          f'{rect(st, SIDE)} != {side_layout(st, [], side_size)}')
+    check('side: kept above', find(st, SIDE)[1]['above'], find(st, SIDE)[1])
+    check('side: stacked above the focused window', find(st, SIDE)[0] > find(st, EDITOR)[0], st['stack'])
+    time.sleep(0.3)
+    ctl.shot('7-side-app')
+
+    # clicking it does not move focus mode to it
+    x, y, w, h = rect(st, SIDE)
+    ctl.click(x + w // 2, y + h // 2)
+    st = wait(lambda s: s['focus'] == SIDE)
+    time.sleep(0.5)
+    st = ctl.state()
+    check('side clicked: side focused', st['focus'] == SIDE, st['focus'])
+    check('side clicked: backdrop still right below the editor',
+          find(st, 'BACKDROP')[0] == find(st, EDITOR)[0] - 1, st['stack'])
+    check('side clicked: editor still centered', rect(st, EDITOR) == expected_rect(st), rect(st, EDITOR))
+    check('side clicked: side not moved', rect(st, SIDE) == side_layout(st, [], side_size), rect(st, SIDE))
+    activate(EDITOR)
+
+    # with a picture-in-picture window, it is centered in the room above it
+    ctl.run([PIP_WINDOW, '480', '270'])
+    st = wait(lambda s: len(pips(s)) == 1 and rect(s, SIDE) == side_layout(s, [(480, 270)], side_size)
+              and pips(s)[0]['r'] == pip_layout(s, [(480, 270)])[0], 20)
+    check('side + pip: pip at the bottom', pips(st) and pips(st)[0]['r'] == pip_layout(st, [(480, 270)])[0],
+          pips(st))
+    check('side + pip: side centered above the pip',
+          rect(st, SIDE) == side_layout(st, [(480, 270)], side_size),
+          f'{rect(st, SIDE)} != {side_layout(st, [(480, 270)], side_size)}')
+    check('side + pip: editor still centered', rect(st, EDITOR) == expected_rect(st), rect(st, EDITOR))
+    time.sleep(0.3)
+    ctl.shot('8-side-app-and-pip')
+
+    # closing the pip window gives the whole area back to the side window
+    js('global.get_window_actors().map(a => a.meta_window).filter(w => w.get_title() === "%s")'
+       '.forEach(w => w.delete(global.get_current_time())); ""' % PIP_TITLE)
+    st = wait(lambda s: not pips(s) and rect(s, SIDE) == side_layout(s, [], side_size))
+    check('pip closed: side centered in the whole area again', rect(st, SIDE) == side_layout(st, [], side_size),
+          rect(st, SIDE))
+    activate(EDITOR)
+
+    ctl.keys(['<Super>f'])
+    st = wait(lambda s: not has_backdrop(s) and all_restored(s, orig) and rect(s, SIDE) == side_orig)
+    check('side exit: geometry restored', rect(st, SIDE) == side_orig, f'{rect(st, SIDE)} != {side_orig}')
+    check('side exit: no longer above', not find(st, SIDE)[1]['above'], find(st, SIDE)[1])
+    check('side exit: windows restored', all_restored(st, orig), st)
+js('global.get_window_actors().map(a => a.meta_window).filter(w => w.get_wm_class() === "%s")'
+   '.forEach(w => w.delete(global.get_current_time())); ""' % SIDE)
+wait(lambda s: find(s, SIDE)[1] is None)
+js(SIDE_SETTING % '[]')
 activate(EDITOR)
 
 # 10. closing the focused window moves focus mode to the next one, closing the last one leaves it

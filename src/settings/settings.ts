@@ -99,6 +99,7 @@ export default class Settings {
     static KEY_WRAPAROUND_FOCUS = 'enable-wraparound-focus';
     static KEY_ENABLE_DIRECTIONAL_FOCUS_TILED_ONLY = 'enable-directional-focus-tiled-only';
     static KEY_RESIZE_COMPLEMENTING_WINDOWS = 'resize-complementing-windows';
+    static KEY_FOCUS_MODE_SIDE_APPS = 'focus-mode-side-apps';
     static KEY_ENABLE_BLUR_SNAP_ASSISTANT = 'enable-blur-snap-assistant';
     static KEY_ENABLE_BLUR_SELECTED_TILEPREVIEW = 'enable-blur-selected-tilepreview';
     static KEY_ENABLE_MOVE_KEYBINDINGS = 'enable-move-keybindings';
@@ -297,6 +298,10 @@ export default class Settings {
 
     static set WRAPAROUND_FOCUS(val: boolean) {
         set_boolean(Settings.KEY_WRAPAROUND_FOCUS, val);
+    }
+
+    static get FOCUS_MODE_SIDE_APPS(): string[] {
+        return Settings.gioSetting.get_strv(Settings.KEY_FOCUS_MODE_SIDE_APPS);
     }
 
     static get ENABLE_DIRECTIONAL_FOCUS_TILED_ONLY(): boolean {

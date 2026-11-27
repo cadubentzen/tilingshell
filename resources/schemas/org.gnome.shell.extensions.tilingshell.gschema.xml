@@ -82,6 +82,11 @@
             <summary>Restrict directional focus to tiled windows</summary>
             <description>When using directional focus navigation, only consider tiled windows</description>
         </key>
+        <key name="focus-mode-side-apps" type="as">
+            <default>[]</default>
+            <summary>Apps kept beside the focused window in focus mode</summary>
+            <description>Application ids (e.g. org.gnome.clocks) whose windows focus mode keeps visible, above the blurred background on the left of the focused window, centered above the picture-in-picture windows.</description>
+        </key>
         <key name="resize-complementing-windows" type="b">
             <default>true</default>
             <summary>Enable auto-resize of the complementing tiled windows</summary>

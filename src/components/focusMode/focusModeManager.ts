@@ -23,6 +23,14 @@ const ABANDONED_TIMEOUT = 1000; // ms to wait for a window to replace a closed o
 // titles of the picture-in-picture windows of Firefox and Chromium
 const PIP_TITLE_REGEX = /^picture[- ]in[- ]picture$/i;
 
+/**
+ * How focus mode places a window: centered with the focus mode geometry, or
+ * aside, kept above the backdrop in the blurred area on the left of the
+ * focused window (picture-in-picture windows, and the side apps chosen in the
+ * settings).
+ */
+type FocusModeWindowKind = 'centered' | 'pip' | 'side';
+
 interface SavedWindowState {
     rect: Mtk.Rectangle;
     maximized: boolean;
@@ -42,6 +50,34 @@ function isPictureInPicture(window: Meta.Window): boolean {
         PIP_TITLE_REGEX.test(window.get_title() ?? '') ||
         /picture-in-picture|\bpip\b/i.test(tag)
     );
+}
+
+/** Windows of the apps the user wants to keep beside the focused window. */
+function isSideWindow(window: Meta.Window): boolean {
+    if (
+        window.get_window_type() !== Meta.WindowType.NORMAL ||
+        window.get_transient_for()
+    )
+        return false;
+
+    const normalize = (id: string) => id.toLowerCase().replace(/\.desktop$/, '');
+    const apps = Settings.FOCUS_MODE_SIDE_APPS.map(normalize);
+    if (apps.length === 0) return false;
+
+    const app = Shell.WindowTracker.get_default().get_window_app(window);
+    return [
+        window.get_wm_class(),
+        window.get_gtk_application_id(),
+        window.get_sandboxed_app_id(),
+        app?.get_id(),
+    ].some(id => !!id && apps.includes(normalize(id)));
+}
+
+/** How a window is placed aside, or null if it is not. */
+function asideKind(window: Meta.Window): 'pip' | 'side' | null {
+    if (isPictureInPicture(window)) return 'pip';
+    if (isSideWindow(window)) return 'side';
+    return null;
 }
 
 /**
@@ -144,9 +180,9 @@ function computeTargetRect(monitorIndex: number): Mtk.Rectangle {
 
 /**
  * The blurred area on the left of the focused window, where picture-in-picture
- * windows go, or null if there is no room for them.
+ * and side windows go, or null if there is no room for them.
  */
-function computePipArea(monitorIndex: number): Mtk.Rectangle | null {
+function computeAsideArea(monitorIndex: number): Mtk.Rectangle | null {
     const workArea = Main.layoutManager.getWorkAreaForMonitor(monitorIndex);
     const outerGaps = Settings.get_outer_gaps();
     const innerGaps = Settings.get_inner_gaps();
@@ -192,6 +228,72 @@ function layoutPipWindows(
     });
 }
 
+/**
+ * Layout of the blurred area on the left of the focused window: the
+ * picture-in-picture windows are stacked at the bottom (see layoutPipWindows),
+ * and the side windows, keeping their size (shrunk if there is not enough
+ * room), are stacked in the middle of the room left above them.
+ */
+function layoutAsideWindows(
+    area: Mtk.Rectangle,
+    pipAspectRatios: number[],
+    sideSizes: { width: number; height: number }[]
+): { pips: Mtk.Rectangle[]; sides: Mtk.Rectangle[] } {
+    const gap = Settings.get_inner_gaps().top;
+    const sideGaps = gap * Math.max(0, sideSizes.length - 1);
+    const sideHeights = sideSizes.map(size => size.height);
+    const sideTotalHeight = sideHeights.reduce((sum, h) => sum + h, 0);
+
+    // keep room for the side windows above the picture-in-picture ones
+    const pipReserved =
+        sideSizes.length > 0
+            ? Math.min(area.height, sideTotalHeight + sideGaps + gap)
+            : 0;
+    const pips =
+        pipAspectRatios.length > 0
+            ? layoutPipWindows(
+                  buildRectangle({
+                      x: area.x,
+                      y: area.y + pipReserved,
+                      width: area.width,
+                      height: area.height - pipReserved,
+                  }),
+                  pipAspectRatios
+              )
+            : [];
+
+    const roomBottom =
+        pips.length > 0
+            ? Math.min(...pips.map(rect => rect.y)) - gap
+            : area.y + area.height;
+    const roomHeight = Math.max(0, roomBottom - area.y);
+    const scale =
+        sideTotalHeight > 0
+            ? Math.min(
+                  1,
+                  Math.max(0, roomHeight - sideGaps) / sideTotalHeight
+              )
+            : 1;
+
+    let y =
+        area.y +
+        Math.floor((roomHeight - sideTotalHeight * scale - sideGaps) / 2);
+    const sides = sideSizes.map(size => {
+        const width = Math.min(size.width, area.width);
+        const height = Math.floor(size.height * scale);
+        const rect = buildRectangle({
+            x: area.x + Math.floor((area.width - width) / 2),
+            y,
+            width,
+            height,
+        });
+        y += height + gap;
+        return rect;
+    });
+
+    return { pips, sides };
+}
+
 interface FocusModeWindowCallbacks {
     /** The geometry given to the window in focus mode. */
     targetRect: () => Mtk.Rectangle;
@@ -203,12 +305,12 @@ interface FocusModeWindowCallbacks {
 /**
  * A window given the focus mode geometry. It remembers the original geometry
  * and maximized state of the window, to restore them when leaving focus mode.
- * Picture-in-picture windows are also kept above the others (and the
- * backdrop) until then.
+ * Windows placed aside (picture-in-picture and side windows) are also kept
+ * above the others (and the backdrop) until then.
  */
 class FocusModeWindow {
     public readonly window: Meta.Window;
-    public readonly isPip: boolean;
+    public readonly kind: FocusModeWindowKind;
     private readonly _callbacks: FocusModeWindowCallbacks;
     private readonly _signals: SignalHandling;
     private readonly _savedState: SavedWindowState;
@@ -218,11 +320,11 @@ class FocusModeWindow {
 
     constructor(
         window: Meta.Window,
-        isPip: boolean,
+        kind: FocusModeWindowKind,
         callbacks: FocusModeWindowCallbacks
     ) {
         this.window = window;
-        this.isPip = isPip;
+        this.kind = kind;
         this._callbacks = callbacks;
         this._signals = new SignalHandling();
         this._savedState = {
@@ -261,6 +363,16 @@ class FocusModeWindow {
         });
     }
 
+    public get isAside(): boolean {
+        return this.kind !== 'centered';
+    }
+
+    /** Size of the window before focus mode. */
+    public get savedSize(): { width: number; height: number } {
+        const rect = this._savedState.rect;
+        return { width: rect.width, height: rect.height };
+    }
+
     /** Width / height of the window before focus mode. */
     public get aspectRatio(): number {
         const rect = this._savedState.rect;
@@ -271,7 +383,7 @@ class FocusModeWindow {
         const window = this.window;
         if (window.is_fullscreen()) return;
 
-        if (this.isPip && !window.is_above()) window.make_above();
+        if (this.isAside && !window.is_above()) window.make_above();
 
         if (!isMaximized(window)) {
             this.moveToTargetRect();
@@ -321,7 +433,7 @@ class FocusModeWindow {
         const window = this.window;
         const state = this._savedState;
         this.release();
-        if (this.isPip && !state.above && window.is_above())
+        if (this.isAside && !state.above && window.is_above())
             window.unmake_above();
         if (window.is_fullscreen()) return;
 
@@ -393,7 +505,8 @@ class FocusModeWindow {
  * the rest of the monitor shows the blurred desktop background. Every other
  * window of that monitor gets the same geometry behind the backdrop, so that
  * switching between windows (e.g. with Alt+Tab) keeps the focus mode layout.
- * Picture-in-picture windows are kept above, in the blurred area on the left.
+ * Picture-in-picture windows and the windows of the side apps chosen in the
+ * settings are kept above, in the blurred area on the left.
  * Focus mode follows the focus, and leaving it gives every window its
  * original position, size and maximized state back.
  */
@@ -445,9 +558,9 @@ export default class FocusModeManager {
     }
 
     private _enter(window: Meta.Window | null) {
-        // if a picture-in-picture window is focused, use the window below it
+        // if a window placed aside is focused, use the window below it
         const target =
-            window && isPictureInPicture(window)
+            window && asideKind(window)
                 ? (this._workspaceWindows()[0] ?? null)
                 : this._focusableWindow(window);
         if (!target) return;
@@ -520,7 +633,7 @@ export default class FocusModeManager {
 
         if (
             window.get_window_type() !== Meta.WindowType.NORMAL ||
-            isPictureInPicture(window) ||
+            asideKind(window) ||
             window.skipTaskbar ||
             window.minimized ||
             window.get_wm_class() === 'gjs'
@@ -608,24 +721,23 @@ export default class FocusModeManager {
             this._workspaceWindows()
                 .filter(win => win.get_monitor() === monitorIndex)
                 .forEach(win => this._manageWindow(win));
-            this._pipWindows()
-                .filter(win => win.get_monitor() === monitorIndex)
-                .forEach(win => this._manageWindow(win, true));
+            this._asideWindows()
+                .filter(([win]) => win.get_monitor() === monitorIndex)
+                .forEach(([win, kind]) => this._manageWindow(win, kind));
         }
         this._backdrop.placeBelow(window);
     }
 
-    private _pipWindows(): Meta.Window[] {
+    private _asideWindows(): [Meta.Window, 'pip' | 'side'][] {
         // picture-in-picture windows may be skipped by the tab list
         const workspace = global.workspaceManager.get_active_workspace();
-        return global.display
-            .list_all_windows()
-            .filter(
-                win =>
-                    isPictureInPicture(win) &&
-                    !win.minimized &&
-                    win.located_on_workspace(workspace)
-            );
+        const windows: [Meta.Window, 'pip' | 'side'][] = [];
+        global.display.list_all_windows().forEach(win => {
+            const kind = asideKind(win);
+            if (kind && !win.minimized && win.located_on_workspace(workspace))
+                windows.push([win, kind]);
+        });
+        return windows;
     }
 
     private _onWindowCreated(window: Meta.Window) {
@@ -636,52 +748,63 @@ export default class FocusModeManager {
 
         const id = actor.connect('first-frame', () => {
             actor.disconnect(id);
+            const kind = asideKind(window);
             if (
                 this.active &&
+                kind &&
                 this._backdrop?.monitorIndex === window.get_monitor() &&
-                isPictureInPicture(window) &&
                 !window.minimized &&
                 window.located_on_workspace(
                     global.workspaceManager.get_active_workspace()
                 )
             )
-                this._manageWindow(window, true);
+                this._manageWindow(window, kind);
         });
     }
 
-    private _pipTargetRect(window: Meta.Window): Mtk.Rectangle {
+    private _asideTargetRect(fmWindow: FocusModeWindow): Mtk.Rectangle {
+        const window = fmWindow.window;
         const monitorIndex = window.get_monitor();
-        const area = computePipArea(monitorIndex);
+        const area = computeAsideArea(monitorIndex);
         if (!area) return window.get_frame_rect();
 
-        const pips = [...this._windows.values()].filter(
-            fmWindow =>
-                fmWindow.isPip && fmWindow.window.get_monitor() === monitorIndex
+        const onMonitor = [...this._windows.values()].filter(
+            other => other.window.get_monitor() === monitorIndex
         );
-        const rects = layoutPipWindows(
+        const pips = onMonitor.filter(other => other.kind === 'pip');
+        const sides = onMonitor.filter(other => other.kind === 'side');
+        const layout = layoutAsideWindows(
             area,
-            pips.map(fmWindow => fmWindow.aspectRatio)
+            pips.map(other => other.aspectRatio),
+            sides.map(other => other.savedSize)
         );
-        const index = pips.findIndex(fmWindow => fmWindow.window === window);
-        return rects[index] ?? window.get_frame_rect();
+        const rect =
+            fmWindow.kind === 'pip'
+                ? layout.pips[pips.indexOf(fmWindow)]
+                : layout.sides[sides.indexOf(fmWindow)];
+        return rect ?? window.get_frame_rect();
     }
 
-    /** Move the picture-in-picture windows to their place in the layout. */
-    private _layoutPipWindows() {
+    /** Move the windows placed aside to their place in the layout. */
+    private _layoutAsideWindows() {
         this._windows.forEach(fmWindow => {
-            if (fmWindow.isPip) fmWindow.moveToTargetRect();
+            if (fmWindow.isAside) fmWindow.moveToTargetRect();
         });
     }
 
-    private _manageWindow(window: Meta.Window, isPip: boolean = false) {
+    private _manageWindow(
+        window: Meta.Window,
+        kind: FocusModeWindowKind = 'centered'
+    ) {
         if (this._windows.has(window)) return;
-        // leave picture-in-picture windows alone if there is no room for them
-        if (isPip && !computePipArea(window.get_monitor())) return;
+        // leave the windows placed aside alone if there is no room for them
+        if (kind !== 'centered' && !computeAsideArea(window.get_monitor()))
+            return;
 
-        const fmWindow: FocusModeWindow = new FocusModeWindow(window, isPip, {
+        const fmWindow: FocusModeWindow = new FocusModeWindow(window, kind, {
             targetRect: () =>
-                isPip
-                    ? this._pipTargetRect(window)
+                fmWindow.isAside
+                    ? this._asideTargetRect(fmWindow)
                     : computeTargetRect(window.get_monitor()),
             // the window is going away, there is nothing to restore
             onUnmanaging: () => {
@@ -703,15 +826,15 @@ export default class FocusModeManager {
         });
         this._windows.set(window, fmWindow);
         fmWindow.center();
-        // make room for the new picture-in-picture window
-        if (isPip) this._layoutPipWindows();
+        // make room for the new window
+        if (fmWindow.isAside) this._layoutAsideWindows();
     }
 
     private _forgetWindow(window: Meta.Window) {
         const fmWindow = this._windows.get(window);
         this._windows.delete(window);
-        // give the room of the window to the other picture-in-picture windows
-        if (fmWindow?.isPip) this._layoutPipWindows();
+        // give the room of the window to the other windows placed aside
+        if (fmWindow?.isAside) this._layoutAsideWindows();
         if (window !== this._window) return;
 
         // the next focused window will take its place
